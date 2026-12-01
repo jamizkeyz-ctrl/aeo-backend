@@ -3,7 +3,8 @@ import uuid
 import asyncio
 import traceback
 from typing import List, Dict, Any, Optional
-from fastapi import FastAPI, BackgroundTasks, HTTPException
+import secrets
+from fastapi import FastAPI, BackgroundTasks, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -35,13 +36,38 @@ app = FastAPI(
     version="1.3.0"
 )
 
+# Browsers no longer talk to this service directly: the Next.js app proxies
+# every call through /api/audit, which holds the key and enforces quotas.
+# Keeping allow_origins=["*"] would re-open the hole the proxy exists to close
+# (and "*" with allow_credentials=True is rejected by browsers anyway).
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv("ALLOWED_ORIGINS", "https://pulseflowaeo.com").split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "x-api-key"],
 )
+
+API_KEY = os.getenv("PULSEFLOW_API_KEY", "")
+
+
+async def require_api_key(x_api_key: str = Header(default="")) -> None:
+    """Reject anything without the shared key.
+
+    This service fans out to OpenAI and Tavily on every request, so an open
+    endpoint is an uncapped bill. Fails closed: with no key configured nothing
+    is served, rather than everything.
+    """
+    if not API_KEY:
+        raise HTTPException(status_code=503, detail="Engine key not configured")
+    if not secrets.compare_digest(x_api_key, API_KEY):
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
 job_store: Dict[str, Dict[str, Any]] = {}
 CONCURRENCY_SEMAPHORE = asyncio.Semaphore(5)
@@ -429,7 +455,7 @@ def health_check():
     }
 
 
-@app.post("/api/v1/aeo/batch-audit")
+@app.post("/api/v1/aeo/batch-audit", dependencies=[Depends(require_api_key)])
 async def start_batch_audit(req: BatchAuditRequest, background_tasks: BackgroundTasks):
     job_id = str(uuid.uuid4())
     clean_d = clean_domain(req.target_domain)
@@ -453,7 +479,7 @@ async def start_batch_audit(req: BatchAuditRequest, background_tasks: Background
     return {"job_id": job_id, "status": "processing"}
 
 
-@app.post("/api/v1/aeo/compare-audit")
+@app.post("/api/v1/aeo/compare-audit", dependencies=[Depends(require_api_key)])
 async def start_compare_audit(req: CompareAuditRequest, background_tasks: BackgroundTasks):
     job_id = str(uuid.uuid4())
     clean_d_a = clean_domain(req.brand_a_domain)
@@ -479,7 +505,7 @@ async def start_compare_audit(req: CompareAuditRequest, background_tasks: Backgr
     return {"job_id": job_id, "status": "processing"}
 
 
-@app.get("/api/v1/aeo/jobs/{job_id}")
+@app.get("/api/v1/aeo/jobs/{job_id}", dependencies=[Depends(require_api_key)])
 async def get_job_status(job_id: str):
     if job_id in job_store and job_store[job_id].get("status") == "completed":
         return job_store[job_id]
@@ -501,4 +527,4 @@ async def get_job_status(job_id: str):
     if job_id in job_store:
         return job_store[job_id]
 
-    raise HTTPException(status_code=404, detail="Job ID not found.")
+    raise HTTPException(status_code=404, detail="Job not found")
